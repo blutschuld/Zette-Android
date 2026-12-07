@@ -125,6 +125,7 @@ public final class InfoThread implements Runnable {
     }
 
     static void currentEventInfo(CheckerThread checker, ResultReceiver receiver) {
+        ThreadMonitor.note("인포", "현재 일정 상태 응답");
         receiver.send(SUCCESS, checker.currentEventInfo(System.currentTimeMillis()).toBundle());
     }
 
@@ -174,6 +175,7 @@ public final class InfoThread implements Runnable {
 
     @Override
     public void run() {
+        ThreadMonitor.note("인포", "일정 #" + eventId + " 조회");
         long id;
         try {
             id = Long.parseLong(eventId == null ? "" : eventId.trim());
@@ -207,6 +209,7 @@ public final class InfoThread implements Runnable {
 
         GpsReader.Result gps;
         try {
+            ThreadMonitor.note("인포", "현재 위치 조회");
             gps = gpsReader.read(CheckerThread.GPS_TIMEOUT);
         } catch (RuntimeException e) {
             Log.w(TAG, "위치 조회 실패", e);
@@ -229,6 +232,7 @@ public final class InfoThread implements Runnable {
         long resolvedAt;
         try {
             Location origin = gps.location;
+            ThreadMonitor.note("인포", "지정 일정 경로 조회");
             CheckerThread.RouteResult route = routes.find(origin.getLongitude(), origin.getLatitude(),
                     event.destination, now, event.start)
                     .get(CheckerThread.ROUTE_TIMEOUT, TimeUnit.MILLISECONDS);
@@ -250,11 +254,13 @@ public final class InfoThread implements Runnable {
         } else if (plan == null) {
             sendError(receiver, ROUTE_UNAVAILABLE, eventId);
         } else {
+            ThreadMonitor.note("인포", "일정 #" + eventId + " 응답 완료");
             receiver.send(SUCCESS, toBundle(event, plan, resolvedAt));
         }
     }
 
     static void sendError(ResultReceiver receiver, int code, String eventId) {
+        ThreadMonitor.note("인포", "일정 조회 오류 코드 " + code);
         Bundle result = new Bundle();
         result.putString(EVENT_ID, eventId);
         receiver.send(code, result);
