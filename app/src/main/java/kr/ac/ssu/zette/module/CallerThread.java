@@ -81,6 +81,12 @@ public final class CallerThread extends Thread {
 
     @Override
     public void run() {
+        String name = "콜러 #" + event.id;
+        ThreadMonitor.note(name, "시작");
+        try { trackEvent(); } finally { ThreadMonitor.callerEnded(name); }
+    }
+
+    private void trackEvent() {
         boolean sent = wasNotified(context, event);
         while (!isInterrupted()) {
             try {
@@ -117,6 +123,7 @@ public final class CallerThread extends Thread {
                 long deadline = noticeAt > now ? Math.min(noticeAt, event.start) : event.start;
                 CheckerThread.Plan prior = plan;
                 boolean priorNoOnTimeRoute = noOnTimeRoute;
+                ThreadMonitor.note("콜러 #" + event.id, "출발 시각 재계산");
                 recalculate(deadline);
                 now = System.currentTimeMillis();
                 synchronized (refreshLock) {
@@ -212,6 +219,7 @@ public final class CallerThread extends Thread {
     }
 
     private void waitForRefresh(long millis) throws InterruptedException {
+        ThreadMonitor.note("콜러 #" + event.id, "다음 확인 대기 (최대 " + Math.max(0, millis / 1000) + "초)");
         synchronized (refreshLock) {
             if (!refreshRequested && millis > 0) {
                 refreshLock.wait(millis);
