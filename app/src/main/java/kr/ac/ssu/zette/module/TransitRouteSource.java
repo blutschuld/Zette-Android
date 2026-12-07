@@ -20,23 +20,26 @@ public class TransitRouteSource implements CheckerThread.RouteSource {
     public final CompletableFuture<CheckerThread.RouteResult> find(
             double originLng, double originLat, String destination,
             long earliestDepartureMillis, long arriveByMillis) {
-        return searchPlace(destination, originLng, originLat).thenCompose(documents -> {
-            if (documents == null || documents.isEmpty()) {
-                throw new IllegalStateException("일정 장소의 검색 결과가 없습니다.");
-            }
-            Place first = documents.get(0);
-            /*
-            // 출발 시각별 최대 5회 조회는 현재 사용하지 않는다.
-            if (supportsDepartureTime()) {
-                return sampleRoutes(originLng, originLat, first, earliestDepartureMillis, arriveByMillis);
-            }
-            */
-            try {
-                return getTransitRoute(originLng, originLat, first.longitude, first.latitude);
-            } catch (RuntimeException error) {
-                return failedRoute(error);
-            }
-        });
+        Place place = parseCoordinates(destination);
+        if (place == null) return failedRoute(new IllegalArgumentException("일정 장소에 위도, 경도가 필요합니다."));
+        try {
+            return getTransitRoute(originLng, originLat, place.longitude, place.latitude);
+        } catch (RuntimeException error) {
+            return failedRoute(error);
+        }
+    }
+
+    static Place parseCoordinates(String destination) {
+        if (destination == null) return null;
+        String[] parts = destination.split(",", -1);
+        if (parts.length != 2) return null;
+        try {
+            double lat = Double.parseDouble(parts[0].trim());
+            double lng = Double.parseDouble(parts[1].trim());
+            return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? new Place(lng, lat) : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     /*
