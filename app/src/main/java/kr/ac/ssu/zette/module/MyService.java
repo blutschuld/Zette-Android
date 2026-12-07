@@ -24,6 +24,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public class MyService extends Service {
+    static final String ACTION_CHECK_NOW = "kr.ac.ssu.zette.action.CHECK_NOW";
     public static final String ACTION_REQUEST_INFO = "kr.ac.ssu.zette.action.REQUEST_INFO";
     public static final String ACTION_REQUEST_CURRENT_EVENT_INFO =
             "kr.ac.ssu.zette.action.REQUEST_CURRENT_EVENT_INFO";
@@ -84,6 +85,7 @@ public class MyService extends Service {
         boolean hasCoarseLocation = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         if (!hasFineLocation && !hasCoarseLocation) {
+            ThreadMonitor.note("서비스", "위치 권한 없음");
             Log.w(TAG, "위치 권한이 없어 서비스를 종료합니다.");
             if (currentRequest && infoReceiver != null) {
                 InfoThread.currentEventInfo(checker, infoReceiver);
@@ -95,9 +97,12 @@ public class MyService extends Service {
         }
 
         startForeground(NOTIFICATION_ID, createNotification());
+        ThreadMonitor.note("서비스", "동작 중");
 
         if (!checkerStarted) {
             checkerStarted = true;
+            requestCheck();
+        } else if (intent != null && ACTION_CHECK_NOW.equals(intent.getAction())) {
             requestCheck();
         }
 
@@ -177,6 +182,7 @@ public class MyService extends Service {
 
     @Override
     public void onDestroy() {
+        ThreadMonitor.note("서비스", "종료");
         checkerStarted = false;
         checkerHandler.removeCallbacks(checkRequest);
         if (calendarObserver != null) {
