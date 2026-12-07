@@ -184,26 +184,43 @@ public final class CheckerThread implements Runnable, AutoCloseable {
 
     @Override
     public void run() {
+        ThreadMonitor.note("체커", "캘린더 조회");
+        try { checkOnce(); } finally { ThreadMonitor.note("체커", "이번 확인 종료"); }
+    }
+
+    private void checkOnce() {
         if (context.checkSelfPermission(Manifest.permission.READ_CALENDAR)
                 != PackageManager.PERMISSION_GRANTED) {
             checkerPlan = null;
+            ThreadMonitor.note("체커", "캘린더 권한 없음");
             Log.w(TAG, "캘린더 읽기 권한이 없습니다.");
             return;
         }
 
         try {
-            Event event = readEvent(context, System.currentTimeMillis(), null);
+            Event event = readEvent(context, System.currentTimeMillis(), null, null, true, candidate -> {
+                boolean active = hasCaller(candidate.id);
+                boolean notified = routes != null && CallerThread.wasNotified(context, candidate);
+                if (active || notified) {
+                    ThreadMonitor.note("체커", "일정 #" + candidate.id
+                            + (active ? " 기존 콜러 추적 중" : " 이미 알림 발송") + " · 다음 일정 확인");
+                    return false;
+                }
+                return true;
+            });
             Plan previousEstimate = checkerPlan;
             if (event == null || previousEstimate != null && (previousEstimate.eventId != event.id
                     || previousEstimate.appointmentMillis != event.start)) checkerPlan = null;
-            if (event == null || hasCaller(event.id)
-                    || (routes != null && CallerThread.wasNotified(context, event))) {
+            if (event == null) ThreadMonitor.note("체커", "새로 추적할 일정 없음");
+            if (event == null) {
                 return;
             }
 
+            ThreadMonitor.note("체커", "일정 #" + event.id + " 위치 조회");
             GpsReader.Result gps = gpsReader.read(GPS_TIMEOUT);
             if (Thread.currentThread().isInterrupted()) return;
             if (!gps.isSuccess()) {
+                ThreadMonitor.note("체커", "위치 조회 실패 " + gps.code);
                 Log.w(TAG, "위치 조회 실패. 오류 코드 " + gps.code);
                 return;
             }
@@ -215,6 +232,7 @@ public final class CheckerThread implements Runnable, AutoCloseable {
             Location origin = gps.location;
             long now = System.currentTimeMillis();
             if (now >= event.start) return;
+            ThreadMonitor.note("체커", "경로 조회");
             RouteResult result = routes.find(origin.getLongitude(), origin.getLatitude(),
                     event.destination, now, event.start).get(ROUTE_TIMEOUT, TimeUnit.MILLISECONDS);
             long resolvedAt = System.currentTimeMillis();
@@ -223,12 +241,17 @@ public final class CheckerThread implements Runnable, AutoCloseable {
                 checkerPlan = plan;
                 if (shouldStartCaller(plan, result, resolvedAt)) {
                     startCaller(event, plan);
+                } else {
+                    ThreadMonitor.note("체커", "일정 #" + event.id + (plan == null
+                            ? " 출발 계획 없음" : " 콜러 조건 미충족 · 출발까지 "
+                                    + (plan.departAtMillis - resolvedAt) / 60000 + "분"));
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (TimeoutException | ExecutionException | RuntimeException e) {
             // 일시적인 실패는 이미 계산한 출발 계획을 취소하지 않는다.
+            ThreadMonitor.note("체커", "조회 실패 " + e.getClass().getSimpleName());
             Log.w(TAG, "일정 또는 경로 조회 실패", e);
         }
     }
@@ -343,6 +366,27 @@ public final class CheckerThread implements Runnable, AutoCloseable {
 
     private static Event readEvent(Context context, long now, Long eventId, Long occurrenceStart,
             boolean requirePlace) {
+        return readEvent(context, now, eventId, occurrenceStart, requirePlace, event -> true);
+    }
+
+    /** 앱의 Application이 구현하면 체커, 콜러, 인포가 같은 일정 소스를 사용한다. */
+    @FunctionalInterface
+    public interface EventReader {
+        Event read(Context context, long now, Long eventId, Long occurrenceStart,
+            boolean requirePlace, java.util.function.Predicate<Event> accept);
+    }
+
+    private static Event readEvent(Context context, long now, Long eventId, Long occurrenceStart,
+            boolean requirePlace, java.util.function.Predicate<Event> accept) {
+        Context app = context.getApplicationContext();
+        if (app instanceof EventReader) {
+            return ((EventReader) app).read(app, now, eventId, occurrenceStart, requirePlace, accept);
+        }
+        return readCalendarEvent(context, now, eventId, occurrenceStart, requirePlace, accept);
+    }
+
+    public static Event readCalendarEvent(Context context, long now, Long eventId, Long occurrenceStart,
+            boolean requirePlace, java.util.function.Predicate<Event> accept) {
         long end = now + CALENDAR_LOOKAHEAD;
         Uri.Builder uri = Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, now);
@@ -369,25 +413,26 @@ public final class CheckerThread implements Runnable, AutoCloseable {
             while (rows.moveToNext()) {
                 String place = rows.getString(2);
                 String destination = place == null ? "" : place.trim();
-                if (!requirePlace || !destination.isEmpty()) {
+                if (!requirePlace || TransitRouteSource.parseCoordinates(destination) != null) {
                     boolean recurring = !rows.isNull(4) || !rows.isNull(5);
-                    return new Event(rows.getLong(0), rows.getString(1), destination,
+                    Event candidate = new Event(rows.getLong(0), rows.getString(1), destination,
                             rows.getLong(3), recurring, rows.getInt(6) != 0 && rows.getInt(7) == 0);
+                    if (accept.test(candidate)) return candidate;
                 }
             }
             return null;
         }
     }
 
-    static final class Event {
-        final long id;
-        final String title;
-        final String destination;
-        final long start;
-        final boolean recurring;
-        final boolean eligibleForDeparture;
+    public static final class Event {
+        public final long id;
+        public final String title;
+        public final String destination;
+        public final long start;
+        public final boolean recurring;
+        public final boolean eligibleForDeparture;
 
-        Event(long id, String title, String destination, long start, boolean recurring,
+        public Event(long id, String title, String destination, long start, boolean recurring,
                 boolean eligibleForDeparture) {
             this.id = id;
             this.title = title;
