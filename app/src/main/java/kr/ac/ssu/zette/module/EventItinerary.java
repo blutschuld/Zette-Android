@@ -1,4 +1,4 @@
-package kr.ac.ssu.zette;
+package kr.ac.ssu.zette.module;
 
 import kr.ac.ssu.zette.route.RouteResult;
 
@@ -27,11 +27,21 @@ final class EventItinerary {
     final RouteResult route;
     final long arrivalAt;
     final List<Ride> rides;
+    // 첫 정류장 도착 예정 (실시간, 최대 3대)과 그 정류장까지 걷는 시간. 모르면 빈 목록, -1
+    final List<RealtimeTransitApi.Arrival> firstStop;
+    final long walkToStopMillis;
 
     EventItinerary(RouteResult route, long arrivalAt, List<Ride> rides) {
+        this(route, arrivalAt, rides, Collections.emptyList(), -1L);
+    }
+
+    EventItinerary(RouteResult route, long arrivalAt, List<Ride> rides,
+            List<RealtimeTransitApi.Arrival> firstStop, long walkToStopMillis) {
         this.route = route;
         this.arrivalAt = arrivalAt;
         this.rides = Collections.unmodifiableList(new ArrayList<>(rides));
+        this.firstStop = Collections.unmodifiableList(new ArrayList<>(firstStop));
+        this.walkToStopMillis = walkToStopMillis;
     }
 
     Ride nextRide(long now) {
@@ -44,7 +54,11 @@ final class EventItinerary {
 
     static EventItinerary estimate(RouteResult route, long departAt) {
         List<Ride> rides = new ArrayList<>();
-        long at = departAt + route.walkToFirstStopSec * 1000L;
+        long travel = CheckerThread.estimateTravelMillis(route);
+        long outerWalk = route.totalTimeSec;
+        for (RouteResult.Segment segment : route.getSegments()) outerWalk -= segment.durationSec;
+        long initialWalk = Math.min(Math.max(0L, outerWalk), Math.max(0L, route.walkToFirstStopSec));
+        long at = departAt + initialWalk * 1000L;
         for (RouteResult.Segment segment : route.getSegments()) {
             if ("BUS".equals(segment.type) || "SUBWAY".equals(segment.type)) {
                 String line = segment.lineNames.isEmpty() ? null : String.join(", ", segment.lineNames);
@@ -52,6 +66,6 @@ final class EventItinerary {
             }
             at += segment.durationSec * 1000L;
         }
-        return new EventItinerary(route, departAt + route.totalTimeSec * 1000L, rides);
+        return new EventItinerary(route, departAt + travel, rides);
     }
 }
