@@ -1,4 +1,4 @@
-package kr.ac.ssu.zette;
+package kr.ac.ssu.zette.module;
 
 import android.Manifest;
 import android.app.Notification;
@@ -8,13 +8,11 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.database.ContentObserver;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.ResultReceiver;
-import android.provider.CalendarContract;
 import android.util.Log;
 
 import java.util.concurrent.ExecutorService;
@@ -23,42 +21,40 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-public class MyService extends Service {
-    static final String ACTION_CHECK_NOW = "kr.ac.ssu.zette.action.CHECK_NOW";
-    public static final String ACTION_REQUEST_INFO = "kr.ac.ssu.zette.action.REQUEST_INFO";
-    public static final String ACTION_REQUEST_CURRENT_EVENT_INFO =
-            "kr.ac.ssu.zette.action.REQUEST_CURRENT_EVENT_INFO";
-    public static final String EXTRA_EVENT_ID = "kr.ac.ssu.zette.extra.EVENT_ID";
-    public static final String EXTRA_INFO_RECEIVER = "kr.ac.ssu.zette.extra.INFO_RECEIVER";
+import kr.ac.ssu.zette.BuildConfig;
+import kr.ac.ssu.zette.R;
+import kr.ac.ssu.zette.data.local.ZetteData;
 
-    private static final String TAG = "MyService";
-    private static final String CHANNEL_ID = "my_service";
+/** 실행 중 Room 일정 변경을 감지하고 10분마다 다음 출발을 확인한다. */
+public class MyService extends Service {
+    private static final String LEGACY_CHANNEL = "my_service";
+    private static final String CHANNEL_ID = "departure_ready";
     private static final int NOTIFICATION_ID = 1001;
-    private static final long CHECK_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(10);
+    private static final long CHECK_INTERVAL = TimeUnit.MINUTES.toMillis(10);
 
     private ExecutorService worker;
-    private ExecutorService infoWorker;
     private ExecutorService realtimeWorker;
     private GpsReader gpsReader;
-    private CheckerThread.RouteSource infoRoutes;
     private CheckerThread checker;
     // 확인 요청과 완료 상태는 메인 스레드에서 관리한다.
     private final Handler checkerHandler = new Handler(Looper.getMainLooper());
-    private final Runnable checkRequest = this::requestCheck;
-    private ContentObserver calendarObserver;
+    // 일정 저장·삭제는 작업 스레드에서 알려오므로 메인으로 넘긴다
+    private final Runnable scheduleChanged = () -> checkerHandler.post(() -> {
+        checker.refreshCallers();
+        requestCheck();
+    });
     private boolean checkerStarted;
     private boolean checkRunning;
     private boolean checkRequested;
+    private final Runnable periodicCheck = this::requestCheck;
 
     @Override
     public void onCreate() {
         super.onCreate();
         worker = Executors.newSingleThreadExecutor();
-        infoWorker = Executors.newSingleThreadExecutor();
         gpsReader = new GpsReader(getApplicationContext());
-        infoRoutes = createRouteSource();
-        String busKey = optionalString("zette_realtime_bus_key");
-        String subwayKey = optionalString("zette_realtime_subway_key");
+        String busKey = BuildConfig.ZETTE_REALTIME_BUS_KEY.trim();
+        String subwayKey = BuildConfig.ZETTE_REALTIME_SUBWAY_KEY.trim();
         RealtimeTransitApi realtime = null;
         if (!busKey.isEmpty() || !subwayKey.isEmpty()) {
             realtimeWorker = new ThreadPoolExecutor(6, 6, 0L, TimeUnit.MILLISECONDS,
@@ -66,67 +62,66 @@ public class MyService extends Service {
             realtime = new RealtimeTransitApi(busKey, subwayKey, realtimeWorker);
         }
         checker = new CheckerThread(getApplicationContext(), gpsReader, createRouteSource(), realtime);
-    }
-
-    private String optionalString(String name) {
-        int id = getResources().getIdentifier(name, "string", getPackageName());
-        return id == 0 ? "" : getString(id).trim();
+        checker.setOnCallerFinished(() -> checkerHandler.post(this::requestCheck));
+        ZetteData.get(this).schedules.addOnDataChangedListener(scheduleChanged);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        boolean currentRequest = intent != null && ACTION_REQUEST_CURRENT_EVENT_INFO.equals(intent.getAction());
-        ResultReceiver infoReceiver = intent != null && (currentRequest || ACTION_REQUEST_INFO.equals(intent.getAction()))
-                ? intent.getParcelableExtra(EXTRA_INFO_RECEIVER) : null;
-        String eventId = infoReceiver == null ? null : intent.getStringExtra(EXTRA_EVENT_ID);
-
         boolean hasFineLocation = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         boolean hasCoarseLocation = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
         if (!hasFineLocation && !hasCoarseLocation) {
-            ThreadMonitor.note("서비스", "위치 권한 없음");
-            Log.w(TAG, "위치 권한이 없어 서비스를 종료합니다.");
-            if (currentRequest && infoReceiver != null) {
-                InfoThread.currentEventInfo(checker, infoReceiver);
-            } else if (infoReceiver != null) {
-                InfoThread.sendError(infoReceiver, InfoThread.LOCATION_UNAVAILABLE, eventId);
-            }
+            Log.w(CheckerThread.ROUTE_LOG, "service: 위치 권한이 없어 종료 → 경로 계산 안 함");
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        startForeground(NOTIFICATION_ID, createNotification());
-        ThreadMonitor.note("서비스", "동작 중");
-
-        if (!checkerStarted) {
-            checkerStarted = true;
-            requestCheck();
-        } else if (intent != null && ACTION_CHECK_NOW.equals(intent.getAction())) {
-            requestCheck();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, createNotification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            } else {
+                startForeground(NOTIFICATION_ID, createNotification());
+            }
+        } catch (RuntimeException e) {
+            Log.w(CheckerThread.ROUTE_LOG, "service: 포그라운드 시작 실패", e);
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
-        if (currentRequest && infoReceiver != null) {
-            InfoThread.currentEventInfo(checker, infoReceiver);
-        } else if (infoReceiver != null) {
-            infoWorker.execute(new InfoThread(getApplicationContext(), gpsReader,
-                    infoRoutes, eventId, infoReceiver));
-        }
+        Log.d(CheckerThread.ROUTE_LOG, "service: 시작 (startId " + startId + ")");
+        // 이미 켜져 있어도 다시 확인한다 (다른 일정 추적 중에 화면이 새 일정 계산을 요청한 경우)
+        checkerStarted = true;
+        requestCheck();
 
         return START_STICKY;
     }
 
-    /** Activity는 요청마다 주 스레드 Handler를 사용하는 ResultReceiver를 전달한다. */
-    public static Intent createInfoRequest(Context context, String eventId, ResultReceiver receiver) {
-        return new Intent(context, MyService.class).setAction(ACTION_REQUEST_INFO)
-                .putExtra(EXTRA_EVENT_ID, eventId)
-                .putExtra(EXTRA_INFO_RECEIVER, receiver);
+    /** 알람·화면 등에서 서비스를 시작한다. 위치 권한이 없거나 백그라운드 시작이 막히면 시작하지 않는다. */
+    public static void start(Context context) {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED
+                && context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            Log.w(CheckerThread.ROUTE_LOG, "service: 위치 권한이 없어 시작하지 않음");
+            return;
+        }
+        try {
+            context.startForegroundService(new Intent(context, MyService.class));
+        } catch (IllegalStateException | SecurityException e) {
+            Log.w(CheckerThread.ROUTE_LOG, "service: 시작 요청 거부됨 (백그라운드 제한 등)", e);
+        }
     }
 
-    /** 현재 추적 중인 일정 정보를 요청한다. 응답에는 새 GPS·경로 조회를 하지 않는다. */
-    public static Intent currentEventInfo(Context context, ResultReceiver receiver) {
-        return new Intent(context, MyService.class).setAction(ACTION_REQUEST_CURRENT_EVENT_INFO)
-                .putExtra(EXTRA_INFO_RECEIVER, receiver);
+    /** 데이터 초기화: 추적을 멈추고 떠 있는 출발 알림과 알림 기록을 지운다. */
+    public static void reset(Context context) {
+        context.stopService(new Intent(context, MyService.class));
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager != null) manager.cancelAll();
+        CallerThread.clearNotified(context);
+        LiveDeparture.clearAll();
     }
 
     private void requestCheck() {
@@ -135,10 +130,9 @@ public class MyService extends Service {
             checkRequested = true;
             return;
         }
-        observeCalendar();
         checkRunning = true;
-        checkerHandler.removeCallbacks(checkRequest);
-        checkerHandler.postDelayed(checkRequest, CHECK_INTERVAL_MILLIS);
+        checkerHandler.removeCallbacks(periodicCheck);
+        checkerHandler.postDelayed(periodicCheck, CHECK_INTERVAL);
         worker.execute(() -> {
             try {
                 checker.run();
@@ -153,26 +147,7 @@ public class MyService extends Service {
         if (checkRequested) {
             checkRequested = false;
             requestCheck();
-        }
-    }
-
-    private void observeCalendar() {
-        if (calendarObserver != null || checkSelfPermission(Manifest.permission.READ_CALENDAR)
-                != PackageManager.PERMISSION_GRANTED) {
             return;
-        }
-        ContentObserver observer = new ContentObserver(checkerHandler) {
-            @Override
-            public void onChange(boolean selfChange) {
-                checker.refreshCallers();
-                requestCheck();
-            }
-        };
-        try {
-            getContentResolver().registerContentObserver(CalendarContract.CONTENT_URI, true, observer);
-            calendarObserver = observer;
-        } catch (SecurityException e) {
-            Log.w(TAG, "캘린더 변경 감시를 등록할 수 없습니다.", e);
         }
     }
 
@@ -182,17 +157,12 @@ public class MyService extends Service {
 
     @Override
     public void onDestroy() {
-        ThreadMonitor.note("서비스", "종료");
         checkerStarted = false;
-        checkerHandler.removeCallbacks(checkRequest);
-        if (calendarObserver != null) {
-            getContentResolver().unregisterContentObserver(calendarObserver);
-            calendarObserver = null;
-        }
+        checkerHandler.removeCallbacksAndMessages(null);
+        ZetteData.get(this).schedules.removeOnDataChangedListener(scheduleChanged);
         // 진행 중인 위치 조회를 인터럽트하면 GpsReader가 위치 요청을 정리한다.
         checker.close();
         worker.shutdownNow();
-        infoWorker.shutdownNow();
         if (realtimeWorker != null) realtimeWorker.shutdownNow();
         super.onDestroy();
     }
@@ -202,20 +172,21 @@ public class MyService extends Service {
         return null;
     }
 
+    // 백그라운드 출발 확인 상태를 표시한다.
     private Notification createNotification() {
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "서비스 실행 상태", NotificationManager.IMPORTANCE_LOW);
-            getSystemService(NotificationManager.class).createNotificationChannel(channel);
-            builder = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            builder = new Notification.Builder(this);
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager.getNotificationChannel(LEGACY_CHANNEL) != null) {
+            manager.deleteNotificationChannel(LEGACY_CHANNEL);
         }
-
-        return builder.setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("서비스 실행 중")
-                .setOngoing(true)
-                .build();
+        manager.createNotificationChannel(new NotificationChannel(
+                CHANNEL_ID, "출발 준비", NotificationManager.IMPORTANCE_MIN));
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notifications)
+                .setContentTitle("출발 일정 확인 중")
+                .setContentText("출발 시각에 맞춰 알려드릴게요.")
+                .setOngoing(true);
+        android.app.PendingIntent open = DepartureNotifier.openApp(this, NOTIFICATION_ID);
+        if (open != null) builder.setContentIntent(open);
+        return builder.build();
     }
 }
