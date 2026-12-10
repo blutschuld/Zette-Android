@@ -1,4 +1,4 @@
-package kr.ac.ssu.zette;
+package kr.ac.ssu.zette.module;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -195,13 +195,14 @@ public final class RealtimeTransitApi {
                     eta = busEta(message);
                 }
                 Boolean last = lastVehicle(text(row, "isLast" + order));
+                if (message.startsWith("[막차]")) last = Boolean.TRUE;   // isLast 가 0 이어도 문구에 막차가 붙는다
                 String lastTime = text(row, "lastTm");
                 if (eta == null && !vehicleId.matches("[1-9][0-9]*")
                         && !Boolean.TRUE.equals(last) && (order != 1 || lastTime.isEmpty())) continue;
+                // destination = 이 정류장 다음 정류장(nxtStn). stationNm1/2 는 버스 현재 위치라 종점으로 쓰지 않는다
                 arrivals.add(new Arrival(Mode.BUS, text(row, "stNm"), text(row, "busRouteId"),
-                        route, text(row, "adirection"), text(row, "stationNm" + order),
-                        vehicleId, "", message, eta, now, last, lastTime,
-                        text(row, "stationNm" + order)));
+                        route, text(row, "adirection"), text(row, "nxtStn"),
+                        vehicleId, "", message, eta, now, last, lastTime, ""));
             }
         }
         return Collections.unmodifiableList(arrivals);
@@ -234,7 +235,9 @@ public final class RealtimeTransitApi {
         return Collections.unmodifiableList(arrivals);
     }
 
-    private static Integer busEta(String message) {
+    // 예: "6분후[1번째 전]", "[막차] 37분후[18번째 전]", "[차고지출발] 105분후[37번째 전]", "곧 도착"
+    static Integer busEta(String message) {
+        message = message.replaceFirst("^(\\[[^\\]]*]\\s*)+", "");   // 앞의 [막차]·[차고지출발] 등은 떼고 본다
         if (message.startsWith("곧 도착") || message.startsWith("곧도착")) return 0;
         Matcher matcher = BUS_DURATION.matcher(message);
         if (!matcher.find()) return null;
@@ -243,15 +246,54 @@ public final class RealtimeTransitApi {
         return Integer.parseInt(matcher.group(1)) * 60 + seconds;
     }
 
+    // 서울 실시간 지하철 subwayId → 화면 노선 이름 (1001~1009 는 N호선)
+    static String subwayLineName(String subwayId) {
+        switch (subwayId) {
+            case "1061": return "중앙선";
+            case "1063": return "경의중앙선";
+            case "1065": return "공항철도";
+            case "1067": return "경춘선";
+            case "1075": return "수인분당선";
+            case "1077": return "신분당선";
+            case "1081": return "경강선";
+            case "1092": return "우이신설선";
+            case "1093": return "서해선";
+            case "1032": return "GTX-A";
+            default:
+                return subwayId.matches("100[1-9]") ? subwayId.substring(3) + "호선" : subwayId;
+        }
+    }
+
     private static Boolean lastVehicle(String value) {
         if ("1".equals(value) || "Y".equalsIgnoreCase(value)) return Boolean.TRUE;
         if ("0".equals(value) || "N".equalsIgnoreCase(value)) return Boolean.FALSE;
         return null;
     }
 
+    private static final Pattern STATIONS_AWAY = Pattern.compile("^\\[(\\d{1,2})]번째 전역");
+
+    // shortcut: 역 사이를 평균 2분으로 어림한다 (먼 열차일수록 오차가 커서 10역까지만). 노선별 실제 역간 시간이 있으면 그걸로
+    static Integer stationsAwayEta(String message, int arrivalCode) {
+        if (arrivalCode == 3) return 60;     // 전역 출발
+        if (arrivalCode == 5) return 90;     // 전역 도착
+        if (arrivalCode == 4) return 120;    // 전역 진입
+        Matcher matcher = STATIONS_AWAY.matcher(message);
+        if (!matcher.find()) return null;
+        int away = Integer.parseInt(matcher.group(1));
+        return away <= 10 ? away * 120 : null;
+    }
+
     private static Integer subwayEta(JSONObject row, int arrivalCode, long now) {
         int seconds = row.optInt("barvlDt", -1);
-        if (seconds <= 0) return arrivalCode == 0 || arrivalCode == 1 ? 0 : null;
+        if (seconds <= 0 && arrivalCode != 0 && arrivalCode != 1) {
+            // 도착 초를 안 주는 노선(1호선·수인분당선 등)은 문구 "3분 20초 후 (시청)" 또는 몇 역 전인지로 어림한다
+            String message = text(row, "arvlMsg2");
+            Integer fromMessage = busEta(message.replace(" ", ""));
+            if (fromMessage == null) fromMessage = stationsAwayEta(message, arrivalCode);
+            if (fromMessage == null) return null;
+            seconds = fromMessage;
+        }
+        if (seconds <= 0) return 0;
         String timestamp = text(row, "recptnDt");
         SimpleDateFormat parser = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
         parser.setTimeZone(TimeZone.getTimeZone("Asia/Seoul"));
@@ -291,7 +333,7 @@ public final class RealtimeTransitApi {
             connection.setRequestProperty("Accept", "application/json");
             int status = connection.getResponseCode();
             if (status != HttpURLConnection.HTTP_OK) {
-                throw new IOException("실시간 교통 조회 HTTP " + status);
+                throw new IOException((url.startsWith(BUS_URL) ? "서울 버스" : "서울 지하철") + " 실시간 조회 HTTP " + status);  // 키는 남기지 않는다
             }
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
